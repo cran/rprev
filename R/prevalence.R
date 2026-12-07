@@ -1,25 +1,30 @@
 INCIDENCE_MARGIN <- 1.5
 MIN_INCIDENCE <- 10
 
-#' Estimate point prevalence at an index date.
+#' Estimate point prevalence at one or more index dates.
 #'
-#' Point prevalence at a specific index date is estimated using contributions to
-#' prevalence from both available registry data, and from Monte Carlo
-#' simulations of the incidence and survival process, as outlined by Crouch et
-#' al (2004) (see References).
+#' Point prevalence at one or more index dates is estimated using contributions
+#' from available registry data and Monte Carlo simulations of the incidence and
+#' survival processes, following Crouch et al. (2014) (see References).
 #'
-#' The most important parameter is \code{num_years_to_estimate}, which governs
-#' the number of previous years of data to use when estimating the prevalence at
-#' the index date. If this parameter is greater than the number of years of
-#' known incident cases available in the supplied registry data (specified with
-#' argument \code{num_registry_years}), then the remaining
-#' \code{num_years_to_estimate - num_registry_years} years of incident data will
-#' be simulated using Monte Carlo simulation.
+#' The \code{index} argument accepts one date or a vector of dates. Dates are
+#' parsed, deduplicated, and sorted chronologically. The
+#' \code{num_years_to_estimate} argument specifies how many years before each
+#' index date contribute to the prevalence estimate. Prevalence is estimated
+#' for every combination of index date and estimation period. Observed registry
+#' cases are counted where available, and incident cases before the registry
+#' start are supplied by Monte Carlo simulation.
 #'
-#' The larger \code{num_years_to_estimate}, the more accurate the prevalence
-#' estimate will be, provided an adequate survival model can be fitted to the
-#' registry data. It is therefore important to provide as much clean registry
-#' data as possible.
+#' When simulation is required, each bootstrap iteration fits the incidence and
+#' survival models once and draws one incident population spanning from the
+#' earliest index date minus the longest period in
+#' \code{num_years_to_estimate} through the latest index date. Each simulated
+#' individual is assigned one random threshold, \eqn{xi_i \sim U(0, 1)}, drawn
+#' uniformly between 0 and 1 and retained across all index dates. The individual
+#' is classified as alive at an index date when \eqn{xi_i} is no greater than
+#' their predicted survival probability at that date. This shared-threshold
+#' construction extends the single-index simulation of Crouch et al. (2014) and
+#' produces temporally consistent survival indicators across the ordered dates.
 #'
 #' Prevalence arises from two stochastic processes: incidence and survival.
 #' This is reflected in the function arguments by multiple options for
@@ -39,15 +44,20 @@ MIN_INCIDENCE <- 10
 #' in \code{surv_formula} and distribution given in \code{dist}. See the vignette for guidance
 #' on providing a custom survival model.
 #'
-#' @param index The date at which to estimate point prevalence as a string in the format
-#' YYYY-MM-DD.
-#' @param num_years_to_estimate Number of years of data to consider when
-#'   estimating point prevalence; multiple values can be specified in a vector.
-#'   If any values are greater than the number of years of registry data
-#'   available before \code{index_date}, incident cases
-#'   for the difference will be simulated.
-#' @param data A data frame with the corresponding column names provided in
-#'   \code{form}.
+#' @param index A single date or vector of dates at which to estimate point
+#'   prevalence. Dates may be supplied as character values in \code{YYYYMMDD} or
+#'   \code{YYYY-MM-DD} format, or as an R \code{Date} vector created, for
+#'   example, with \code{as.Date(c("2011-01-01", "2012-01-01"))}. Dates are
+#'   deduplicated and sorted chronologically before estimation; any unparseable
+#'   value produces an error.
+#' @param data A data frame containing the columns referenced by the incidence
+#'   and survival models and by the column-name arguments.
+#' @param num_years_to_estimate Number of years preceding each index date during
+#'   which incident cases are included in the prevalence estimate. For example,
+#'   a value of 5 includes cases incident during the five years preceding each
+#'   index date. Multiple estimation periods can be supplied in a vector and are
+#'   evaluated for every normalized index date. The part of an estimation period
+#'   before the registry start is supplied by simulation.
 #' @param inc_formula A formula specifying the columns used in the incidence process.
 #'     The LHS should be the name of the column holding the incident dates,
 #'     with the RHS specifying any variables that should be stratified by, or 1 if no
@@ -59,9 +69,10 @@ MIN_INCIDENCE <- 10
 #'
 #' @param inc_model An object that has a \code{draw_incident_population}
 #'     method. See the vignette for further guidance.
-#' @param surv_formula A formula used to specify a survival model, where the
-#' LHS a Surv object, as used by \code{flexsurvreg}.
-#' @param dist The distribution used by the default parametric survival model.
+#' @param surv_formula A survival-model formula accepted by
+#'   \code{flexsurvreg}, specified as \code{Surv(time, status) ~ predictors}.
+#' @param dist The distribution used by the default parametric survival model:
+#'   \code{"exponential"}, \code{"weibull"}, or \code{"lognormal"}.
 #' @param surv_model An object that has a \code{predict_survival_probability}
 #'     method. See the vignette for further guidance.
 #' @param registry_start_date The starting date of the registry. If not supplied
@@ -87,49 +98,81 @@ MIN_INCIDENCE <- 10
 #' @param precision Integer representing the number of decimal places required.
 #'
 #' @return A \code{prevalence} object containing the following attributes:
-#'   \item{estimates}{Prevalence estimates at the specified years as both absolute and rates.}
-#'   \item{simulated}{A \code{data.table} containing simulated incident cases from each bootstrap iteration
-#'     Each row corresponds to a simulated incident case with their simulated attributes and survival status.
-#'     Binary flags are provided beginning \code{prev_}, which indicate whether that person contributed
-#'     to the prevalence for the specified time-period. The \code{prev_registry} flag indicates whether that
-#'     person was incident during the registry time-span and alive at the index. These cases are used to
-#'     assess the model fit, as the numbers can be simply compared to the known registry prevalence.}
-#'   \item{counted}{The number of incident cases present in the registry data set.}
-#'   \item{full_surv_model}{The survival model built on the complete registry data set.}
-#'   \item{full_inc_model}{The incidence model built on the complete registry data set.}
-#'   \item{surv_models}{A list of the survival models fitted to each bootstrap iteration.}
-#'   \item{inc_models}{A list of the incidence models fitted to each bootstrap iteration.}
-#'   \item{index_date}{The index date.}
-#'   \item{est_years}{The years at which prevalence is estimated at.}
+#'   \item{estimates}{A named list with one element for each estimation period
+#'     specified in \code{num_years_to_estimate} (for example, \code{y5}). Each
+#'     element is a data frame with one row per normalized index date and columns
+#'     for \code{index_date}, absolute prevalence, and, when
+#'     \code{population_size} is supplied, the prevalence rate and confidence
+#'     limits.}
+#'   \item{simulated}{A \code{data.table} of simulated incident cases from all
+#'     bootstrap iterations, or \code{NULL} when simulation is not required.
+#'     The \code{sim} column identifies the bootstrap iteration.
+#'     \code{alive_k###} records survival at the corresponding position in
+#'     \code{index_dates}, and \code{prev_<years>yr_k###} records contribution
+#'     to the corresponding estimation period and index date.}
+#'   \item{counted}{A numeric vector of registry-counted prevalent cases named
+#'     by index date, or \code{NULL} when registry prevalence cannot be counted.}
+#'   \item{full_surv_model}{The survival model fitted to the complete registry
+#'     data, or the supplied custom survival model.}
+#'   \item{full_inc_model}{The incidence model fitted to the complete registry
+#'     data, or the supplied custom incidence model, when simulation is
+#'     performed; otherwise \code{NULL}.}
+#'   \item{surv_models}{A list containing one survival model refitted to each
+#'     bootstrap sample when simulation is performed, otherwise \code{NULL}.}
+#'   \item{inc_models}{A list containing one incidence model refitted to each
+#'     bootstrap sample when simulation is performed, otherwise \code{NULL}.}
+#'   \item{index_dates}{The sorted, unique index dates as a \code{Date} vector.}
+#'   \item{est_years}{The requested prevalence estimation periods in years.}
 #'   \item{counted_incidence_rate}{The overall incidence rate in the registry data set.}
 #'   \item{registry_start}{The date the registry was identified at starting at.}
 #'   \item{proportion}{The denominator to use for estimating prevalence rates.}
 #'   \item{status_col}{The column in the registry data containing the survival status.}
 #'   \item{N_boot}{The number of bootstrap iterations that were run.}
-#'   \item{means}{Covariate means, used when plotting Kaplan-Meier estimators using \code{survfit}.}
-#'   \item{max_event_time}{The maximum time-to-event in the registry data. Again, used in
-#'     \code{survfit} to scale the time-axis.}
-#'   \item{pval}{The p-value resulting from a hypothesis test on the difference between the
-#'   simulated and counted prevalence on the time-span covered by the registry. Tests the
-#'   prevalence fit; if a significant result is found then further diagnostics are required.}
+#'   \item{means}{Covariate means and modes used by \code{survfit}, or
+#'     \code{NULL} when simulation is not performed.}
+#'   \item{max_event_time}{When incident and death columns are available, the
+#'     maximum observed time to event in days, used by \code{survfit} to define
+#'     the time axis for predicted survival curves.}
+#'   \item{pval}{A goodness-of-fit measure used to assess whether simulated
+#'     prevalence is consistent with registry-counted prevalence. When
+#'     simulation is performed, it contains the p-value from a Poisson test
+#'     comparing the two over the registry-covered period. A single value is
+#'     returned for one index date and a named vector for multiple index dates.}
 #'
 #' @references Crouch, Simon, et al. "Determining disease prevalence from
 #'   incidence and survival using simulation techniques." Cancer epidemiology
-#'   38.2 (2014): 193-199.
+#'   38.2 (2014): 193-199. \doi{10.1016/j.canep.2014.02.005}.
 #' @examples
 #' data(prevsim)
 #'
 #' \dontrun{
-#' data(prevsim)
+#' set.seed(123)
 #'
-#' prevalence(index='2013-01-30',
-#'            num_years_to_estimate=c(3, 5, 10, 20),
-#'            data=prevsim,
-#'            inc_formula = entrydate ~ sex,
-#'            surv_formula = Surv(time, status) ~ age + sex,
-#'            dist='weibull',
-#'            population_size = 1e6,
-#'            death_column = 'eventdate')
+#' single_index <- prevalence(
+#'     index = "2012-01-01",
+#'     num_years_to_estimate = c(5, 10),
+#'     data = prevsim,
+#'     inc_formula = entrydate ~ sex,
+#'     surv_formula = Surv(time, status) ~ age + sex,
+#'     dist = "weibull",
+#'     N_boot = 100,
+#'     population_size = 1e6,
+#'     death_column = "eventdate")
+#'
+#' # Input dates are deduplicated and sorted before estimation.
+#' multi_index <- prevalence(
+#'     index = c("2012-01-01", "2010-01-01", "2011-01-01", "2011-01-01"),
+#'     num_years_to_estimate = c(5, 10),
+#'     data = prevsim,
+#'     inc_formula = entrydate ~ sex,
+#'     surv_formula = Surv(time, status) ~ age + sex,
+#'     dist = "weibull",
+#'     N_boot = 100,
+#'     population_size = 1e6,
+#'     death_column = "eventdate")
+#'
+#' print(multi_index)
+#' summary(multi_index)
 #' }
 #'
 #' @family prevalence functions
@@ -154,7 +197,6 @@ prevalence <- function(index, num_years_to_estimate,
                        precision=2) {
 
     # Needed for CRAN check
-    alive_at_index <- NULL
     incident_date <- NULL
 
     if (is.null(incident_column)) {
@@ -208,12 +250,16 @@ prevalence <- function(index, num_years_to_estimate,
         registry_start_date <- min(data[[incident_column]])
     }
 
-    index <- suppressWarnings(lubridate::ymd(index))
-    if (is.na(index)) {
-        stop("Error: Index date '", index, "' cannot be parsed as a date. Please enter it as a string in %Y%m%d or %Y-%m-%d format.")
+    raw_index <- index
+    index_dates <- suppressWarnings(lubridate::ymd(index))
+    if (any(is.na(index_dates))) {
+        bad_inputs <- raw_index[is.na(index_dates)]
+        stop("Error: Index date(s) '", paste(bad_inputs, collapse=", "),
+             "' cannot be parsed as a date. Please enter it as a string in %Y%m%d or %Y-%m-%d format.")
     }
+    index_dates <- sort(unique(index_dates))
     registry_start_date <- lubridate::ymd(registry_start_date)
-    sim_start_date <- index - lubridate::years(max(num_years_to_estimate))
+    sim_start_date <- min(index_dates) - lubridate::years(max(num_years_to_estimate))
 
     # NEED SIMULATION:
     #   - have N years > R registry years available
@@ -244,22 +290,23 @@ prevalence <- function(index, num_years_to_estimate,
             surv_model <- build_survreg(surv_formula, data, dist)
         }
 
-        prev_sim <- sim_prevalence(data, index, sim_start_date,
+        prev_sim <- sim_prevalence(data, index_dates, sim_start_date,
                                    inc_model, surv_model,
                                    age_column=age_column,
                                    age_dead=age_dead,
                                    N_boot=N_boot)
 
-        # Create column indicating whether contributed to prevalence for each year of interest
+        # Create columns indicating contribution to prevalence for each index date and year of interest
         for (year in num_years_to_estimate) {
-            # Determine starting incident date
-            starting_incident_date <- index - lubridate::years(year)
-
-            # We'll create a new column to hold a binary indicator of whether that observation contributes to prevalence
-            col_name <- paste0("prev_", year, "yr")
-
-            # Determine prevalence as incident date is in range and alive at index date
-            prev_sim$results[, (col_name) := as.numeric((incident_date > starting_incident_date & incident_date < index) & alive_at_index)]
+            for (k in seq_along(index_dates)) {
+                index_k <- index_dates[k]
+                starting_incident_date <- index_k - lubridate::years(year)
+                alive_col <- sprintf("alive_k%03d", k)
+                col_name <- sprintf("prev_%dyr_k%03d", year, k)
+                prev_sim$results[, (col_name) := as.numeric((incident_date > starting_incident_date &
+                                                             incident_date < index_k) &
+                                                            get(alive_col) == 1)]
+            }
         }
 
     } else {
@@ -267,10 +314,11 @@ prevalence <- function(index, num_years_to_estimate,
     }
 
     # Determine point estimates of prevalence by combining simulated and counted values
+    sim_results <- if (!is.null(prev_sim)) prev_sim$results else NULL
     names <- sapply(num_years_to_estimate, function(x) paste('y', x, sep=''))
     estimates <- lapply(setNames(num_years_to_estimate, names),
-                        new_point_estimate,  # Function
-                        prev_sim$results, index, data,
+                        new_point_estimate_multi,
+                        sim_results, index_dates, data,
                         counted_formula,
                         registry_start_date,
                         status_column,
@@ -285,20 +333,23 @@ prevalence <- function(index, num_years_to_estimate,
         if (!status_column %in% colnames(data)) {
             stop("Error: cannot find status column '", status_column, "' in data frame.")
         }
-        counted_prev <- counted_prevalence(counted_formula, index, data, registry_start_date, status_column)
+        counted_prev <- vapply(index_dates,
+                               function(idx) counted_prevalence(counted_formula, idx, data, registry_start_date, status_column),
+                               numeric(1))
+        names(counted_prev) <- as.character(index_dates)
     } else {
         counted_prev <- NULL
     }
     object <- list(estimates=estimates,
-                   simulated=prev_sim$results,
+                   simulated=sim_results,
                    counted=counted_prev,
                    full_surv_model=surv_model,
                    full_inc_model=full_inc_model,
                    surv_models=surv_models,
                    inc_models=inc_models,
-                   index_date=index,
+                   index_dates=index_dates,
                    est_years=num_years_to_estimate,
-                   counted_incidence_rate = nrow(data) / as.numeric(difftime(index,
+                   counted_incidence_rate = nrow(data) / as.numeric(difftime(max(index_dates),
                                                                              registry_start_date,
                                                                              units='days')),
                    registry_start=registry_start_date,
@@ -385,8 +436,9 @@ counted_prevalence <- function(formula, index, data, start_date, status_col) {
 #' with population survival data where a cure model is used, and calculation of
 #' the posterior distributions of each.
 #' @inheritParams prevalence
+#' @param index_dates The date(s) at which to estimate point prevalence as \code{Date} values.
 #' @param starting_date The initial date to start simulating prevalence from as a \code{Date} object.
-#'     Typically the index date - (Nyears * 365.25). Allows for non-whole year prevalence estimations.
+#'     Typically the earliest index date - (Nyears * 365.25). Allows for non-whole year prevalence estimations.
 #'
 #' @return A list with the following attributes:
 #'   \item{results}{A data.table containing the simulated incident populations from each
@@ -396,7 +448,7 @@ counted_prevalence <- function(formula, index, data, start_date, status_col) {
 #'   \item{surv_models}{A list containing survival models built on each bootstrap sample.}
 #'   \item{inc_models}{A list containing incidence models built on each bootstrap sample.}
 #' @importFrom survival survfit
-sim_prevalence <- function(data, index, starting_date,
+sim_prevalence <- function(data, index_dates, starting_date,
                            inc_model, surv_model,
                            age_column='age',
                            N_boot=1000,
@@ -404,14 +456,12 @@ sim_prevalence <- function(data, index, starting_date,
                            {
 
     # Needed for CRAN check
-    alive_at_index <- NULL
-    time_to_index <- NULL
+    xi <- NULL
 
     data <- data[complete.cases(data), ]
     full_data <- data
 
-    covars <- extract_covars(surv_model)
-    number_incident_days <- as.numeric(difftime(index, starting_date, units='days'))
+    number_incident_days <- as.numeric(difftime(max(index_dates), starting_date, units='days'))
 
     run_sample <- function() {
         # bootstrap dataset
@@ -425,15 +475,39 @@ sim_prevalence <- function(data, index, starting_date,
         incident_population <- draw_incident_population(bs_inc, full_data, number_incident_days, extract_covars(bs_surv))
         data.table::setDT(incident_population)
 
-        # For each individual determine the time between incidence and the index
         incident_date <- as.Date(starting_date + incident_population[[1]])
-        time_to_index <- as.numeric(difftime(index, incident_date, units='days'))
+        covar_data <- as.data.frame(incident_population[, -1, with=FALSE])
+        if (ncol(covar_data) == 0) {
+            covar_data <- data.frame(row.names=seq_len(nrow(incident_population)))
+        }
+        xi <- if (length(index_dates) > 1) runif(nrow(incident_population)) else NULL
 
-        # Estimate whether alive as Bernouilli trial with p = S(t)
-        surv_prob <- predict_survival_probability(bs_surv, incident_population[, -1], time_to_index)
+        for (k in seq_along(index_dates)) {
+            time_to_index_k <- as.numeric(difftime(index_dates[k], incident_date, units='days'))
+            mask <- time_to_index_k >= 0
+            surv_prob_k <- numeric(nrow(incident_population))
+            if (any(mask)) {
+                surv_prob_k[mask] <- predict_survival_probability(bs_surv,
+                                                                  covar_data[mask, , drop=FALSE],
+                                                                  time_to_index_k[mask])
+            }
+            if (length(index_dates) == 1) {
+                alive_k <- rbinom(length(surv_prob_k), size=1, prob=surv_prob_k)
+            } else {
+                alive_k <- integer(length(xi))
+                alive_k[mask] <- as.integer(xi[mask] <= surv_prob_k[mask])
+            }
+            col_k <- sprintf("alive_k%03d", k)
+            incident_population[, (col_k) := alive_k]
+
+            if (!is.null(age_column) && age_column %in% colnames(incident_population)) {
+                too_old <- (incident_population[[age_column]]*DAYS_IN_YEAR + time_to_index_k) > age_dead * DAYS_IN_YEAR
+                incident_population[too_old, (col_k) := 0L]
+            }
+        }
+
         incident_population[, 'incident_date' := incident_date]
-        incident_population[, 'time_to_index' := time_to_index]
-        incident_population[, 'alive_at_index' := rbinom(length(surv_prob), size=1, prob=surv_prob)]
+
         list(pop=incident_population,
              surv=bs_surv,
              inc=bs_inc)
@@ -451,13 +525,20 @@ sim_prevalence <- function(data, index, starting_date,
 
     # Force death at 100 if possible
     if (!is.null(age_column) & age_column %in% colnames(results)) {
-        results[(get(age_column)*DAYS_IN_YEAR + time_to_index) > age_dead * DAYS_IN_YEAR, alive_at_index := 0]
+        for (k in seq_along(index_dates)) {
+            time_to_index_k <- as.numeric(difftime(index_dates[k], results$incident_date, units='days'))
+            alive_col <- sprintf("alive_k%03d", k)
+            results[(get(age_column)*DAYS_IN_YEAR + time_to_index_k) > age_dead * DAYS_IN_YEAR, (alive_col) := 0L]
+        }
     } else {
         message("No column found for age in ", age_column, ", so cannot assume death at 100 years of age. Be careful of 'infinite' survival times.")
     }
 
     # These intermediary columns aren't useful for the user and would just clutter up the output
-    results[, c('time_to_index', 'time_to_entry') := NULL]
+    helper_cols <- intersect(c('time_to_index', 'time_to_entry'), names(results))
+    if (length(helper_cols) > 0) {
+        results[, (helper_cols) := NULL]
+    }
 
     list(results=results,
          full_surv_model=surv_model,
@@ -468,18 +549,34 @@ sim_prevalence <- function(data, index, starting_date,
 
 #' @export
 print.prevalence <- function(x, ...) {
-    cat(paste0("Estimated prevalence at ", x$index_date, ":\n"))
-    lapply(names(x$estimates), function(item) {
+    cat("Estimated prevalence:\n")
+    rows <- list()
+    for (item in names(x$estimates)) {
         year <- strsplit(item, 'y')[[1]][2]
-        abs_prev_est <- x$estimates[[item]][1]
-        if (length(x$estimates[[item]]) > 1) {
-            rel_prev <- x$estimates[[item]][2]
-            rel_prev_est <- paste0("(", rel_prev, " per ", x$proportion, ")")
-        } else {
-            rel_prev_est <- NULL
+        est <- x$estimates[[item]]
+        if (is.null(x$index_dates) || length(x$index_dates) == 0) {
+            stop("Error: prevalence object must contain non-empty 'index_dates'.")
         }
-        cat(paste(year, "years:", abs_prev_est, rel_prev_est, '\n'))
-    })
+
+        if (!is.data.frame(est)) {
+            stop("Error: prevalence object estimates must be data.frame entries.")
+        }
+        if (!"index_date" %in% names(est)) {
+            stop("Error: prevalence object estimate data.frame must contain 'index_date'.")
+        }
+
+        make_rows <- function(df) {
+            df$years <- as.numeric(year)
+            abs_cols <- grep("^absolute", names(df), value=TRUE)
+            other_cols <- setdiff(names(df), c("index_date", "years", abs_cols))
+            df <- df[, c("index_date", "years", abs_cols, other_cols), drop=FALSE]
+            df
+        }
+        rows[[item]] <- make_rows(est)
+    }
+    table_out <- do.call(rbind, rows)
+    table_out <- table_out[order(table_out$index_date, table_out$years), , drop=FALSE]
+    print(table_out, row.names=FALSE)
 }
 
 #' @export
@@ -495,17 +592,42 @@ summary.prevalence <- function(object, ...) {
     cat("\n")
 
     cat("Registry Data\n~~~~~~~~~~~~~\n")
-    cat("Index date:", as.character(object$index_date), "\n")
+    index_dates <- object$index_dates
+    if (is.null(index_dates) || length(index_dates) == 0) {
+        stop("Error: prevalence object must contain non-empty 'index_dates'.")
+    }
+    cat("Index date(s):", paste(as.character(index_dates), collapse=", "), "\n")
     cat("Start date:", as.character(object$registry_start), "\n")
     cat("Overall incidence rate:", round(object$counted_incidence_rate, 3), "\n")
-    cat("Counted prevalent cases:", object$counted, "\n")
+    if (!is.null(object$counted)) {
+        if (length(object$counted) > 1) {
+            cat("Counted prevalent cases:\n")
+            print(data.frame(index_date=names(object$counted),
+                             counted=as.numeric(object$counted)),
+                  row.names=FALSE)
+        } else {
+            cat("Counted prevalent cases:\n")
+            print(data.frame(index_date=as.character(index_dates[1]),
+                             counted=as.numeric(object$counted)),
+                  row.names=FALSE)
+        }
+    } else {
+        cat("Counted prevalent cases: NA\n")
+    }
 
-    if (!all(is.na(object$simulated))) {
+    if (!is.null(object$simulated)) {
         cat("\nSimulation\n~~~~~~~~~~\n")
         cat("Iterations:", object$N_boot, "\n")
         cat("Average incidence rate:",
             round(object$simulated[, length(incident_date), by=sim][, mean(V1)] / (max(object$est_years)*DAYS_IN_YEAR), 3),
             "\n")
-        cat("P-value:", object$pval)
+        if (!is.null(object$pval) && any(!is.na(object$pval))) {
+            if (length(object$pval) == 1) {
+                cat("P-value:", object$pval)
+            } else {
+                cat("P-values:\n")
+                print(data.frame(index_date=names(object$pval), pval=object$pval), row.names=FALSE)
+            }
+        }
     }
 }
